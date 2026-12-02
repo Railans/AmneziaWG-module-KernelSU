@@ -48,7 +48,7 @@ jobs:
           git clone --depth=1 --branch "$AWG_TAG" \
             https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git awg
 
-      - name: Patch compat.h to allow building alongside built-in WireGuard
+- name: Patch compat.h to allow building alongside built-in WireGuard
         run: |
           python3 - <<'EOF'
           import re
@@ -62,6 +62,18 @@ jobs:
               '// disabled built-in wireguard guard for GKI',
               code
           )
+
+          # Алиасы для таймеров Linux 6.2+ на ядре 6.1
+          timer_compat = """
+          #include <linux/timer.h>
+          #ifndef timer_delete
+          #define timer_delete del_timer
+          #endif
+          #ifndef timer_delete_sync
+          #define timer_delete_sync del_timer_sync
+          #endif
+          """
+          code += timer_compat
 
           with open("awg/src/compat/compat.h", "w") as f:
               f.write(code)
