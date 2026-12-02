@@ -30,7 +30,7 @@ jobs:
       - name: Install utilities inside DDK container
         run: |
           apt-get update && apt-get install -y --no-install-recommends \
-            git curl ca-certificates python3 zip kmod && \
+            git ca-certificates python3 zip kmod && \
           rm -rf /var/lib/apt/lists/*
 
       - name: Locate DDK toolchain and kernel headers
@@ -40,38 +40,15 @@ jobs:
           KDIR="$(find /opt/ddk -maxdepth 3 -name 'Module.symvers' -exec dirname {} \; | head -1)"
           echo "clang_bin=${CLANG_BIN}" >> "$GITHUB_OUTPUT"
           echo "kdir=${KDIR}" >> "$GITHUB_OUTPUT"
-          echo "Found Clang: ${CLANG_BIN}"
-          echo "Found KDIR: ${KDIR}"
 
-      - name: Audit missing symbols in Module.symvers
-        run: |
-          SYMVERS="${{ steps.ddk.outputs.kdir }}/Module.symvers"
-          echo "=== Checking GKI KMI exported symbols ==="
-          for sym in udp_sock_create4 udp_sock_create6 setup_udp_tunnel_sock \
-                     udp_tunnel_xmit_skb udp_tunnel6_xmit_skb udp_tunnel_sock_release \
-                     chacha20poly1305_encrypt chacha20poly1305_decrypt \
-                     blake2s_update blake2s_final curve25519_generic; do
-            if grep -qE "\b${sym}\b" "$SYMVERS"; then
-              echo "[OK]      $sym"
-            else
-              echo "[MISSING] $sym (will be bundled into amneziawg.ko)"
-            fi
-          done
-
-      - name: Clone AmneziaWG and fetch AOSP udp_tunnel sources
+      - name: Clone AmneziaWG repository
         env:
-          KMI: ${{ github.event.inputs.kmi || 'android14-6.1' }}
           AWG_TAG: ${{ github.event.inputs.awg_tag || 'v3.1.20261113-02' }}
         run: |
           git clone --depth=1 --branch "$AWG_TAG" \
             https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git awg
 
-          curl -fsSL "https://android.googlesource.com/kernel/common/+archive/refs/heads/${KMI}/net/ipv4.tar.gz" \
-            | tar -xz -C awg/src udp_tunnel.c
-          curl -fsSL "https://android.googlesource.com/kernel/common/+archive/refs/heads/${KMI}/net/ipv6.tar.gz" \
-            | tar -xz -C awg/src ip6_udp_tunnel.c
-
-      - name: Patch compat.h and isolate udp_tunnel symbols
+      - name: Patch compat.h to allow building alongside built-in WireGuard
         run: |
           python3 - <<'EOF'
           import re
@@ -79,34 +56,16 @@ jobs:
           with open("awg/src/compat/compat.h", "r") as f:
               code = f.read()
 
-          # 1. Снимаем блокировку Linux >= 5.6 / вшитого CONFIG_WIREGUARD=y
+          # Снимаем блокировку сборки при вшитом CONFIG_WIREGUARD=y / Linux >= 5.6
           code = re.sub(
               r'#\s*error\s+"WireGuard has been merged[^"]*"',
               '// disabled built-in wireguard guard for GKI',
               code
           )
 
-          # 2. Отключаем внешние ядерные крипто-библиотеки (используем встроенные в awg)
-          for sym in [
-              "COMPAT_CAN_USE_CHACHA20POLY1305",
-              "COMPAT_CAN_USE_BLAKE2S",
-              "COMPAT_CAN_USE_CURVE25519"
-          ]:
-              code = re.sub(rf'#\s*define\s+{sym}\b', f'// #define {sym}', code)
-
           with open("awg/src/compat/compat.h", "w") as f:
               f.write(code)
           EOF
-
-          # 3. Убираем EXPORT_SYMBOL и переименовываем функции udp_tunnel во избежание конфликтов
-          sed -i 's/EXPORT_SYMBOL[^;]*;//g' awg/src/udp_tunnel.c awg/src/ip6_udp_tunnel.c
-          for fn in udp_sock_create4 udp_sock_create6 setup_udp_tunnel_sock \
-                    udp_tunnel_xmit_skb udp_tunnel6_xmit_skb udp_tunnel_sock_release; do
-            sed -i "s/\b${fn}\b/awg_${fn}/g" awg/src/*.c awg/src/*.h awg/src/udp_tunnel.c awg/src/ip6_udp_tunnel.c
-          done
-
-          # 4. Добавляем объектные файлы udp_tunnel в сборку модуля
-          sed -i 's/amneziawg-y :=/amneziawg-y := udp_tunnel.o ip6_udp_tunnel.o/' awg/src/Makefile
 
       - name: Set target vermagic and compile amneziawg.ko
         env:
@@ -124,7 +83,6 @@ jobs:
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
-            KBUILD_MODPOST_WARN=1 \
             modules
 
       - name: Verify compiled module metadata
@@ -156,7 +114,6 @@ jobs:
           EOF
           chmod 0755 ksu-mod/post-fs-data.sh
 
-          # Стандартный update-binary / updater-script для установки через KSU Next Manager
           cat <<'EOF' > ksu-mod/META-INF/com/google/android/update-binary
           #!/sbin/sh
           umask 022
