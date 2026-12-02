@@ -55,22 +55,24 @@ jobs:
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1) -D_LINUX_WIREGUARD_H -D_UAPI_LINUX_WIREGUARD_H"
 
-          make -C awg-tools/src \
-            PLATFORM=android WITH_WGQUICK=yes \
-            CC="$CC_BIN" \
-            RUNSTATEDIR=/data/misc/amneziawg
+          make -C awg-tools/src             PLATFORM=android WITH_WGQUICK=yes             CC="$CC_BIN"             RUNSTATEDIR=/data/misc/amneziawg
 
-          "$NDK_BIN/llvm-strip" awg-tools/src/wg awg-tools/src/wg-quick && cp awg-tools/src/wg awg-tools/src/awg && cp awg-tools/src/wg-quick awg-tools/src/awg-quick
-          file awg-tools/src/awg awg-tools/src/awg-quick
+          mkdir -p build-out
+          install -m 0755 awg-tools/src/wg build-out/awg
+          if [ -f awg-tools/src/wg-quick/android ]; then
+            install -m 0755 awg-tools/src/wg-quick/android build-out/awg-quick
+          else
+            install -m 0755 awg-tools/src/wg-quick build-out/awg-quick
+          fi
+          "$NDK_BIN/llvm-strip" build-out/awg build-out/awg-quick
+          file build-out/awg build-out/awg-quick
 
       - name: Upload awg-tools binaries
         uses: actions/upload-artifact@v4
         with:
           name: awg-tools-arm64
           if-no-files-found: error
-          path: |
-            awg-tools/src/awg
-            awg-tools/src/awg-quick
+          path: build-out/
 
   build-kmod:
     needs: build-tools
