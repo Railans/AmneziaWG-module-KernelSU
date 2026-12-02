@@ -56,11 +56,11 @@ jobs:
           CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1) -D_LINUX_WIREGUARD_H -D_UAPI_LINUX_WIREGUARD_H"
 
           make -C awg-tools/src \
-            PLATFORM=android \
+            PLATFORM=android WITH_WGQUICK=yes \
             CC="$CC_BIN" \
             RUNSTATEDIR=/data/misc/amneziawg
 
-          "$NDK_BIN/llvm-strip" awg-tools/src/awg awg-tools/src/awg-quick
+          "$NDK_BIN/llvm-strip" awg-tools/src/wg awg-tools/src/wg-quick && cp awg-tools/src/wg awg-tools/src/awg && cp awg-tools/src/wg-quick awg-tools/src/awg-quick
           file awg-tools/src/awg awg-tools/src/awg-quick
 
       - name: Upload awg-tools binaries
