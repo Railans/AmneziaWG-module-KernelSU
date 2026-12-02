@@ -59,11 +59,7 @@ jobs:
 
           mkdir -p build-out
           install -m 0755 awg-tools/src/wg build-out/awg
-          if [ -f awg-tools/src/wg-quick/android ]; then
-            install -m 0755 awg-tools/src/wg-quick/android build-out/awg-quick
-          else
-            install -m 0755 awg-tools/src/wg-quick build-out/awg-quick
-          fi
+          $CC_BIN -O2 -o build-out/awg-quick awg-tools/src/wg-quick/android.c -ldl
           "$NDK_BIN/llvm-strip" build-out/awg build-out/awg-quick
           file build-out/awg build-out/awg-quick
 
