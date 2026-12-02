@@ -48,104 +48,112 @@ jobs:
           git clone --depth=1 --branch "$AWG_TAG" \
             https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git awg
 
-      - name: Patch compat.h to allow building alongside built-in WireGuard
+      - name: Patch compat.h and inject GKI kprobes symbol shim
         run: |
-          python3 - <<'EOF'
-          import re
+          cat <<'EOF' > awg/src/gki_ksyms.c
+          #include <linux/kernel.h>
+          #include <linux/kprobes.h>
+          #include <linux/random.h>
+          #include <linux/siphash.h>
+          #include <linux/netdevice.h>
+          #include <linux/inetdevice.h>
+          #include <net/ip_tunnels.h>
+          #include <net/dst_cache.h>
+          #include <net/icmp.h>
+          #include <net/ipv6.h>
+          #include <net/ip6_route.h>
+          #include <net/sock.h>
+          #include <crypto/blake2s.h>
+          #include <crypto/chacha.h>
+          #include <crypto/chacha20poly1305.h>
+          #include <crypto/curve25519.h>
 
-          with open("awg/src/compat/compat.h", "r") as f:
-              code = f.read()
+          static unsigned long (*kln)(const char *name);
 
-          # Снимаем блокировку сборки при вшитом CONFIG_WIREGUARD=y / Linux >= 5.6
-          code = re.sub(
-              r'#\s*error\s+"WireGuard has been merged[^"]*"',
-              '// disabled built-in wireguard guard for GKI',
-              code
-          )
+          const u8 curve25519_null_point[CURVE25519_KEY_SIZE] = { 0 };
+          const u8 curve25519_base_point[CURVE25519_KEY_SIZE] = { 9 };
+          struct header_ops ip_tunnel_header_ops;
 
-          # Алиасы для таймеров Linux 6.2+ на ядре 6.1
-          timer_compat = """
-          #include <linux/timer.h>
-          #ifndef timer_delete
-          #define timer_delete del_timer
-          #endif
-          #ifndef timer_delete_sync
-          #define timer_delete_sync del_timer_sync
-          #endif
-          """
-          code += timer_compat
+          static void (*p_blake2s_update)(struct blake2s_state *, const u8 *, size_t);
+          static void (*p_blake2s_final)(struct blake2s_state *, u8 *);
+          static void (*p_curve25519_generic)(u8 [CURVE25519_KEY_SIZE], const u8 [CURVE25519_KEY_SIZE], const u8 [CURVE25519_KEY_SIZE]);
+          static int  (*p_wait_for_random_bytes)(void);
+          static void (*p_chacha20poly1305_encrypt)(u8 *, const u8 *, const size_t, const u8 *, const size_t, const u64, const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static bool (*p_chacha20poly1305_decrypt)(u8 *, const u8 *, const size_t, const u8 *, const size_t, const u64, const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static void (*p_xchacha20poly1305_encrypt)(u8 *, const u8 *, const size_t, const u8 *, const size_t, const u8 [XCHACHA20POLY1305_NONCE_SIZE], const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static bool (*p_xchacha20poly1305_decrypt)(u8 *, const u8 *, const size_t, const u8 *, const size_t, const u8 [XCHACHA20POLY1305_NONCE_SIZE], const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static bool (*p_chacha20poly1305_encrypt_sg_inplace)(struct scatterlist *, size_t, const u8 *, const size_t, const u64, const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static bool (*p_chacha20poly1305_decrypt_sg_inplace)(struct scatterlist *, size_t, const u8 *, const size_t, const u64, const u8 [CHACHA20POLY1305_KEY_SIZE]);
+          static void (*p_chacha_init_arch)(u32 *, const u32 *, const u8 *);
+          static void (*p_chacha_crypt_arch)(u32 *, u8 *, const u8 *, unsigned int, int);
+          static __be16 (*p_ip_tunnel_parse_protocol)(const struct sk_buff *);
+          static void (*p_icmp_ndo_send)(struct sk_buff *, int, int, __be32);
+          static void (*p_icmpv6_ndo_send)(struct sk_buff *, u8, u8, __u32);
+          static struct rtable *(*p_dst_cache_get_ip4)(struct dst_cache *, __be32 *);
+          static struct dst_entry *(*p_dst_cache_get_ip6)(struct dst_cache *, struct in6_addr *);
+          static void (*p_dst_cache_reset_now)(struct dst_cache *);
+          static __be32 (*p_inet_confirm_addr)(struct net *, struct in_device *, __be32, __be32, int);
+          static struct dst_entry *(*p_ip6_dst_lookup_flow)(struct net *, const struct sock *, struct flowi6 *, const struct in6_addr *);
+          static void (*p_sk_set_memalloc)(struct sock *);
+          static bool (*p_ipv6_mod_enabled)(void);
+          static u64 (*p___siphash_unaligned)(const void *, size_t, const siphash_key_t *);
+          static u32 (*p_hsiphash_2u32)(const u32, const u32, const hsiphash_key_t *);
+          static u32 (*p_hsiphash_3u32)(const u32, const u32, const u32, const hsiphash_key_t *);
 
-          with open("awg/src/compat/compat.h", "w") as f:
-              f.write(code)
-          EOF
+          #define RESOLVE(name) do { \
+              p_##name = (void *)kln(#name); \
+              if (!p_##name) { pr_err("amneziawg: failed to resolve %s\n", #name); return -ENOENT; } \
+          } while (0)
 
-      - name: Set target vermagic and compile amneziawg.ko
-        env:
-          TARGET_UNAME: ${{ github.event.inputs.target_uname || '6.1.162-android14-11-g9dd05ae3a1de-ab16261587' }}
-        run: |
-          export PATH="${{ steps.ddk.outputs.clang_bin }}:$PATH"
-          KDIR="${{ steps.ddk.outputs.kdir }}"
+          int gki_ksyms_init(void)
+          {
+              struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+              unsigned long ops_addr;
 
-          if [ -f "$KDIR/include/generated/utsrelease.h" ]; then
-            echo "#define UTS_RELEASE \"${TARGET_UNAME}\"" > "$KDIR/include/generated/utsrelease.h"
-          fi
+              if (register_kprobe(&kp) < 0)
+                  return -ENOENT;
+              kln = (void *)kp.addr;
+              unregister_kprobe(&kp);
+              if (!kln)
+                  return -ENOENT;
 
-          make -C "$KDIR" \
-            M="$PWD/awg/src" \
-            ARCH=arm64 \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            modules
+              ops_addr = kln("ip_tunnel_header_ops");
+              if (!ops_addr)
+                  return -ENOENT;
+              memcpy(&ip_tunnel_header_ops, (const void *)ops_addr, sizeof(ip_tunnel_header_ops));
 
-      - name: Verify compiled module metadata
-        run: |
-          ls -lh awg/src/amneziawg.ko
-          modinfo awg/src/amneziawg.ko
+              RESOLVE(blake2s_update);
+              RESOLVE(blake2s_final);
+              RESOLVE(curve25519_generic);
+              RESOLVE(wait_for_random_bytes);
+              RESOLVE(chacha20poly1305_encrypt);
+              RESOLVE(chacha20poly1305_decrypt);
+              RESOLVE(xchacha20poly1305_encrypt);
+              RESOLVE(xchacha20poly1305_decrypt);
+              RESOLVE(chacha20poly1305_encrypt_sg_inplace);
+              RESOLVE(chacha20poly1305_decrypt_sg_inplace);
+              RESOLVE(chacha_init_arch);
+              RESOLVE(chacha_crypt_arch);
+              RESOLVE(ip_tunnel_parse_protocol);
+              RESOLVE(icmp_ndo_send);
+              RESOLVE(icmpv6_ndo_send);
+              RESOLVE(dst_cache_get_ip4);
+              RESOLVE(dst_cache_get_ip6);
+              RESOLVE(dst_cache_reset_now);
+              RESOLVE(inet_confirm_addr);
+              RESOLVE(ip6_dst_lookup_flow);
+              RESOLVE(sk_set_memalloc);
+              RESOLVE(ipv6_mod_enabled);
+              RESOLVE(__siphash_unaligned);
+              RESOLVE(hsiphash_2u32);
+              RESOLVE(hsiphash_3u32);
+              return 0;
+          }
 
-      - name: Package KernelSU Next module zip
-        env:
-          KMI: ${{ github.event.inputs.kmi || 'android14-6.1' }}
-          AWG_TAG: ${{ github.event.inputs.awg_tag || 'v3.1.20261113-02' }}
-        run: |
-          mkdir -p ksu-mod/META-INF/com/google/android
-          cp awg/src/amneziawg.ko ksu-mod/
-
-          cat <<EOF > ksu-mod/module.prop
-          id=amneziawg_kmod
-          name=AmneziaWG Kernel Module (${KMI})
-          version=${AWG_TAG}
-          versionCode=3100
-          author=GKI-AutoBuild
-          description=AmneziaWG ${AWG_TAG} kernel module built for ${KMI}
-          EOF
-
-          cat <<'EOF' > ksu-mod/post-fs-data.sh
-          #!/system/bin/sh
-          MODDIR=${0%/*}
-          insmod "$MODDIR/amneziawg.ko"
-          EOF
-          chmod 0755 ksu-mod/post-fs-data.sh
-
-          cat <<'EOF' > ksu-mod/META-INF/com/google/android/update-binary
-          #!/sbin/sh
-          umask 022
-          ui_print() { echo "$1"; }
-          require_new_magisk() { exit 1; }
-          OUTFD=$2
-          ZIPFILE=$3
-          mount /data 2>/dev/null
-          [ -f /data/adb/magisk/util_functions.sh ] && . /data/adb/magisk/util_functions.sh || exit 1
-          install_module
-          exit 0
-          EOF
-          echo "#MAGISK" > ksu-mod/META-INF/com/google/android/updater-script
-
-          cd ksu-mod && zip -r9 "../amneziawg-kmod-${KMI}.zip" .
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: amneziawg-kmod-${{ github.event.inputs.kmi || 'android14-6.1' }}
-          path: |
-            awg/src/amneziawg.ko
-            amneziawg-kmod-*.zip
+          void blake2s_update(struct blake2s_state *s, const u8 *in, size_t len) { p_blake2s_update(s, in, len); }
+          void blake2s_final(struct blake2s_state *s, u8 *out) { p_blake2s_final(s, out); }
+          void curve25519_generic(u8 out[CURVE25519_KEY_SIZE], const u8 s[CURVE25519_KEY_SIZE], const u8 p[CURVE25519_KEY_SIZE]) { p_curve25519_generic(out, s, p); }
+          int wait_for_random_bytes(void) { return p_wait_for_random_bytes(); }
+          void chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { p_chacha20poly1305_encrypt(dst, src, len, ad, ad_len, n, k); }
+          bool chacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { return p_chacha20poly1305_decrypt(dst, src, len, ad, ad_len, n, k); }
+          void xchacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u8 n[XCHACHA20POLY1305_NONCE_SIZE], const u8 k[CHACHA20POLY1305_KEY_SIZE]) { p_xchacha20poly1305_encrypt(dst, src, len, ad, ad_len, n
