@@ -48,7 +48,7 @@ jobs:
           git clone --depth=1 --branch "$AWG_TAG" \
             https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git awg
 
-- name: Patch compat.h to allow building alongside built-in WireGuard
+      - name: Patch compat.h to allow building alongside built-in WireGuard
         run: |
           python3 - <<'EOF'
           import re
