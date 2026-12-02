@@ -56,12 +56,14 @@ jobs:
           #include <linux/random.h>
           #include <linux/siphash.h>
           #include <linux/netdevice.h>
-          #include <linux/inetdevice.h>
-          #include <net/dst_cache.h>
-          #include <net/icmp.h>
-          #include <net/ipv6.h>
-          #include <net/ip6_route.h>
-          #include <net/sock.h>
+          #include <linux/scatterlist.h>
+          #include <linux/in6.h>
+          struct rtable;
+          struct dst_cache;
+          struct dst_entry;
+          struct in_device;
+          struct sock;
+          struct flowi6;
           #include <crypto/blake2s.h>
           #include <crypto/chacha.h>
           #include <crypto/chacha20poly1305.h>
