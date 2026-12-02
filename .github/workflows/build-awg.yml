@@ -21,7 +21,58 @@ on:
       - '.github/workflows/build-awg.yml'
 
 jobs:
+  build-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone AmneziaWG tools
+        run: |
+          git clone --depth=1 https://github.com/amnezia-vpn/amneziawg-tools.git awg-tools
+
+      - name: Patch add_if() to prefer kernel module
+        run: |
+          python3 - <<'EOF'
+          import re
+
+          p = "awg-tools/src/wg-quick/android.c"
+          with open(p, "r") as f:
+              code = f.read()
+
+          code, n = re.subn(
+              r'if\s*\(\s*is_awg_on\s*\)(\s*cmd\("amneziawg-go %s", iface\);)',
+              r'if (is_awg_on && access("/sys/module/amneziawg", F_OK) != 0)\1',
+              code,
+              count=1
+          )
+          assert n == 1, "add_if() pattern not found in android.c"
+
+          with open(p, "w") as f:
+              f.write(code)
+          EOF
+          grep -n -C 2 "amneziawg" awg-tools/src/wg-quick/android.c
+
+      - name: Cross-compile awg and awg-quick for Android arm64
+        run: |
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1)"
+
+          make -C awg-tools/src \
+            PLATFORM=android \
+            CC="$CC_BIN" \
+            RUNSTATEDIR=/data/misc/amneziawg
+
+          "$NDK_BIN/llvm-strip" awg-tools/src/awg awg-tools/src/awg-quick
+          file awg-tools/src/awg awg-tools/src/awg-quick
+
+      - name: Upload awg-tools binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: awg-tools-arm64
+          path: |
+            awg-tools/src/awg
+            awg-tools/src/awg-quick
+
   build-kmod:
+    needs: build-tools
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:${{ github.event.inputs.kmi || 'android14-6.1' }}
@@ -241,6 +292,12 @@ jobs:
           ls -lh awg/src/amneziawg.ko
           modinfo awg/src/amneziawg.ko
 
+      - name: Download compiled awg-tools
+        uses: actions/download-artifact@v4
+        with:
+          name: awg-tools-arm64
+          path: ksu-mod/system/bin
+
       - name: Package KernelSU Next module zip
         env:
           KMI: ${{ github.event.inputs.kmi || 'android14-6.1' }}
@@ -248,6 +305,7 @@ jobs:
         run: |
           mkdir -p ksu-mod/META-INF/com/google/android
           cp awg/src/amneziawg.ko ksu-mod/
+          chmod 0755 ksu-mod/system/bin/awg ksu-mod/system/bin/awg-quick
 
           cat <<EOF > ksu-mod/module.prop
           id=amneziawg_kmod
@@ -255,7 +313,7 @@ jobs:
           version=${AWG_TAG}
           versionCode=3100
           author=GKI-AutoBuild
-          description=AmneziaWG ${AWG_TAG} kernel module built for ${KMI}
+          description=AmneziaWG ${AWG_TAG} kernel module and patched tools built for ${KMI}
           EOF
 
           cat <<'EOF' > ksu-mod/post-fs-data.sh
