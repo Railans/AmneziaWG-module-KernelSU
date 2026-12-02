@@ -55,7 +55,8 @@ jobs:
           #include <linux/kprobes.h>
           #include <linux/random.h>
           #include <linux/siphash.h>
-          #include <linux/netdevice.h>
+          struct sk_buff;
+          struct header_ops { void *fns[6]; };
           #include <linux/scatterlist.h>
           #include <linux/in6.h>
           struct rtable;
