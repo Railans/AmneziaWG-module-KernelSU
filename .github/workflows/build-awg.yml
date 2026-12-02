@@ -53,7 +53,7 @@ jobs:
       - name: Cross-compile awg and awg-quick for Android arm64
         run: |
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1)"
+          CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1) -D_LINUX_WIREGUARD_H -D_UAPI_LINUX_WIREGUARD_H"
 
           make -C awg-tools/src \
             PLATFORM=android \
