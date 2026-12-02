@@ -156,4 +156,135 @@ jobs:
           int wait_for_random_bytes(void) { return p_wait_for_random_bytes(); }
           void chacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { p_chacha20poly1305_encrypt(dst, src, len, ad, ad_len, n, k); }
           bool chacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { return p_chacha20poly1305_decrypt(dst, src, len, ad, ad_len, n, k); }
-          void xchacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u8 n[XCHACHA20POLY1305_NONCE_SIZE], const u8 k[CHACHA20POLY1305_KEY_SIZE]) { p_xchacha20poly1305_encrypt(dst, src, len, ad, ad_len, n
+          void xchacha20poly1305_encrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u8 n[XCHACHA20POLY1305_NONCE_SIZE], const u8 k[CHACHA20POLY1305_KEY_SIZE]) { p_xchacha20poly1305_encrypt(dst, src, len, ad, ad_len, n, k); }
+          bool xchacha20poly1305_decrypt(u8 *dst, const u8 *src, const size_t len, const u8 *ad, const size_t ad_len, const u8 n[XCHACHA20POLY1305_NONCE_SIZE], const u8 k[CHACHA20POLY1305_KEY_SIZE]) { return p_xchacha20poly1305_decrypt(dst, src, len, ad, ad_len, n, k); }
+          bool chacha20poly1305_encrypt_sg_inplace(struct scatterlist *s, size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { return p_chacha20poly1305_encrypt_sg_inplace(s, len, ad, ad_len, n, k); }
+          bool chacha20poly1305_decrypt_sg_inplace(struct scatterlist *s, size_t len, const u8 *ad, const size_t ad_len, const u64 n, const u8 k[CHACHA20POLY1305_KEY_SIZE]) { return p_chacha20poly1305_decrypt_sg_inplace(s, len, ad, ad_len, n, k); }
+          void chacha_init_arch(u32 *s, const u32 *k, const u8 *iv) { p_chacha_init_arch(s, k, iv); }
+          void chacha_crypt_arch(u32 *s, u8 *dst, const u8 *src, unsigned int b, int n) { p_chacha_crypt_arch(s, dst, src, b, n); }
+          __be16 ip_tunnel_parse_protocol(const struct sk_buff *skb) { return p_ip_tunnel_parse_protocol(skb); }
+          void icmp_ndo_send(struct sk_buff *skb, int t, int c, __be32 i) { p_icmp_ndo_send(skb, t, c, i); }
+          void icmpv6_ndo_send(struct sk_buff *skb, u8 t, u8 c, __u32 i) { p_icmpv6_ndo_send(skb, t, c, i); }
+          struct rtable *dst_cache_get_ip4(struct dst_cache *c, __be32 *s) { return p_dst_cache_get_ip4(c, s); }
+          struct dst_entry *dst_cache_get_ip6(struct dst_cache *c, struct in6_addr *s) { return p_dst_cache_get_ip6(c, s); }
+          void dst_cache_reset_now(struct dst_cache *c) { p_dst_cache_reset_now(c); }
+          __be32 inet_confirm_addr(struct net *n, struct in_device *d, __be32 dst, __be32 loc, int sc) { return p_inet_confirm_addr(n, d, dst, loc, sc); }
+          struct dst_entry *ip6_dst_lookup_flow(struct net *n, const struct sock *sk, struct flowi6 *fl, const struct in6_addr *fa) { return p_ip6_dst_lookup_flow(n, sk, fl, fa); }
+          void sk_set_memalloc(struct sock *sk) { p_sk_set_memalloc(sk); }
+          bool ipv6_mod_enabled(void) { return p_ipv6_mod_enabled(); }
+          u64 __siphash_unaligned(const void *d, size_t l, const siphash_key_t *k) { return p___siphash_unaligned(d, l, k); }
+          u32 hsiphash_2u32(const u32 a, const u32 b, const hsiphash_key_t *k) { return p_hsiphash_2u32(a, b, k); }
+          u32 hsiphash_3u32(const u32 a, const u32 b, const u32 c, const hsiphash_key_t *k) { return p_hsiphash_3u32(a, b, c, k); }
+          EOF
+
+          python3 - <<'EOF'
+          import re
+
+          # 1. Патчим compat.h (блокировка WireGuard + таймеры 6.2+)
+          with open("awg/src/compat/compat.h", "r") as f:
+              code = f.read()
+          code = re.sub(r'#\s*error\s+"WireGuard has been merged[^"]*"', '// disabled built-in wireguard guard', code)
+          code += """
+          #include <linux/timer.h>
+          #ifndef timer_delete
+          #define timer_delete del_timer
+          #endif
+          #ifndef timer_delete_sync
+          #define timer_delete_sync del_timer_sync
+          #endif
+          """
+          with open("awg/src/compat/compat.h", "w") as f:
+              f.write(code)
+
+          # 2. Вызываем gki_ksyms_init() в самом начале wg_mod_init() в main.c
+          with open("awg/src/main.c", "r") as f:
+              main_c = f.read()
+          main_c = "extern int gki_ksyms_init(void);\n" + main_c
+          main_c = re.sub(
+              r'(static\s+int\s+__init\s+wg_mod_init\s*\(\s*void\s*\)\s*\{\s*\n\s*int\s+ret;)',
+              r'\1\n\tret = gki_ksyms_init();\n\tif (ret < 0)\n\t\treturn ret;',
+              main_c,
+              count=1
+          )
+          with open("awg/src/main.c", "w") as f:
+              f.write(main_c)
+
+          # 3. Добавляем gki_ksyms.o в Kbuild / Makefile
+          kbuild_path = "awg/src/Kbuild"
+          with open(kbuild_path, "r") as f:
+              kb = f.read()
+          kb = kb.replace("amneziawg-y :=", "amneziawg-y := gki_ksyms.o")
+          with open(kbuild_path, "w") as f:
+              f.write(kb)
+          EOF
+
+      - name: Set target vermagic and compile amneziawg.ko
+        env:
+          TARGET_UNAME: ${{ github.event.inputs.target_uname || '6.1.162-android14-11-g9dd05ae3a1de-ab16261587' }}
+        run: |
+          export PATH="${{ steps.ddk.outputs.clang_bin }}:$PATH"
+          KDIR="${{ steps.ddk.outputs.kdir }}"
+
+          if [ -f "$KDIR/include/generated/utsrelease.h" ]; then
+            echo "#define UTS_RELEASE \"${TARGET_UNAME}\"" > "$KDIR/include/generated/utsrelease.h"
+          fi
+
+          make -C "$KDIR" \
+            M="$PWD/awg/src" \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            modules
+
+      - name: Verify compiled module metadata
+        run: |
+          ls -lh awg/src/amneziawg.ko
+          modinfo awg/src/amneziawg.ko
+
+      - name: Package KernelSU Next module zip
+        env:
+          KMI: ${{ github.event.inputs.kmi || 'android14-6.1' }}
+          AWG_TAG: ${{ github.event.inputs.awg_tag || 'v3.1.20261113-02' }}
+        run: |
+          mkdir -p ksu-mod/META-INF/com/google/android
+          cp awg/src/amneziawg.ko ksu-mod/
+
+          cat <<EOF > ksu-mod/module.prop
+          id=amneziawg_kmod
+          name=AmneziaWG Kernel Module (${KMI})
+          version=${AWG_TAG}
+          versionCode=3100
+          author=GKI-AutoBuild
+          description=AmneziaWG ${AWG_TAG} kernel module built for ${KMI}
+          EOF
+
+          cat <<'EOF' > ksu-mod/post-fs-data.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          insmod "$MODDIR/amneziawg.ko"
+          EOF
+          chmod 0755 ksu-mod/post-fs-data.sh
+
+          cat <<'EOF' > ksu-mod/META-INF/com/google/android/update-binary
+          #!/sbin/sh
+          umask 022
+          ui_print() { echo "$1"; }
+          require_new_magisk() { exit 1; }
+          OUTFD=$2
+          ZIPFILE=$3
+          mount /data 2>/dev/null
+          [ -f /data/adb/magisk/util_functions.sh ] && . /data/adb/magisk/util_functions.sh || exit 1
+          install_module
+          exit 0
+          EOF
+          echo "#MAGISK" > ksu-mod/META-INF/com/google/android/updater-script
+
+          cd ksu-mod && zip -r9 "../amneziawg-kmod-${KMI}.zip" .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: amneziawg-kmod-${{ github.event.inputs.kmi || 'android14-6.1' }}
+          path: |
+            awg/src/amneziawg.ko
+            amneziawg-kmod-*.zip
