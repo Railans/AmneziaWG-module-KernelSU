@@ -57,7 +57,6 @@ jobs:
           #include <linux/siphash.h>
           #include <linux/netdevice.h>
           #include <linux/inetdevice.h>
-          #include <net/ip_tunnels.h>
           #include <net/dst_cache.h>
           #include <net/icmp.h>
           #include <net/ipv6.h>
