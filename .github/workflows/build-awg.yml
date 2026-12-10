@@ -453,31 +453,133 @@ jobs:
           cp ksu-mod/AmneziaWG.apk ./AmneziaWG.apk
           chmod 0755 ksu-mod/system/bin/awg ksu-mod/system/bin/awg-quick
 
+          cat <<EOF > ksu-mod/kmi.env
+          KMI="${KMI}"
+          EOF
+
           cat <<EOF > ksu-mod/module.prop
           id=amneziawg_kmod
           name=AmneziaWG Kernel Module (${KMI})
           version=${AWG_TAG}
           versionCode=3100
           author=GKI-AutoBuild
-          description=AmneziaWG ${AWG_TAG} kernel module, patched tools and app built for ${KMI}
+          description=status: ⏳ Reboot required to load module | ${KMI}
           EOF
+
+          cat <<'EOF' > ksu-mod/check_status.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          [ -f "$MODDIR/kmi.env" ] && . "$MODDIR/kmi.env"
+
+          update_desc() {
+            _prop="$MODDIR/module.prop"
+            _tmp="${_prop}.tmp"
+            [ -f "$_prop" ] || return 0
+            grep -v '^description=' "$_prop" > "$_tmp"
+            printf 'description=%s\n' "$1" >> "$_tmp"
+            mv -f "$_tmp" "$_prop"
+            chmod 0644 "$_prop"
+          }
+
+          if [ -d /sys/module/amneziawg ]; then
+            _ver=""
+            if [ -r /sys/module/amneziawg/version ]; then
+              _ver=$(cat /sys/module/amneziawg/version 2>/dev/null)
+            fi
+            if [ -n "$_ver" ]; then
+              update_desc "status: ✅ Loaded (v${_ver}) | ${KMI}"
+            else
+              update_desc "status: ✅ Loaded | ${KMI}"
+            fi
+          else
+            _err=""
+            if [ -s "$MODDIR/.last_error" ]; then
+              _err=$(head -n 1 "$MODDIR/.last_error" 2>/dev/null | tr -d '\r' | cut -c1-60)
+            fi
+            if [ -n "$_err" ]; then
+              update_desc "status: ❌ Failed (${_err})"
+            else
+              update_desc "status: ❌ Not loaded | ${KMI}"
+            fi
+          fi
+          EOF
+          chmod 0755 ksu-mod/check_status.sh
 
           cat <<'EOF' > ksu-mod/post-fs-data.sh
           #!/system/bin/sh
           MODDIR=${0%/*}
+          rm -f "$MODDIR/.last_error"
+
           if [ ! -d /sys/module/amneziawg ]; then
-            insmod "$MODDIR/amneziawg.ko"
+            ERR_MSG=$(insmod "$MODDIR/amneziawg.ko" 2>&1)
+            RC=$?
+            if [ "$RC" -ne 0 ] && [ -n "$ERR_MSG" ]; then
+              printf '%s\n' "$ERR_MSG" > "$MODDIR/.last_error"
+            fi
           fi
+
+          sh "$MODDIR/check_status.sh"
           EOF
           chmod 0755 ksu-mod/post-fs-data.sh
+
+          cat <<'EOF' > ksu-mod/boot-completed.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          sh "$MODDIR/check_status.sh"
+          EOF
+          chmod 0755 ksu-mod/boot-completed.sh
+
+          cat <<'EOF' > ksu-mod/action.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+
+          echo "=== AmneziaWG Kernel Module Status ==="
+          echo "Kernel: $(uname -r)"
+
+          if [ ! -d /sys/module/amneziawg ]; then
+            echo "Module not loaded, attempting insmod..."
+            rm -f "$MODDIR/.last_error"
+            ERR_MSG=$(insmod "$MODDIR/amneziawg.ko" 2>&1)
+            RC=$?
+            if [ "$RC" -ne 0 ] && [ -n "$ERR_MSG" ]; then
+              printf '%s\n' "$ERR_MSG" > "$MODDIR/.last_error"
+              echo "insmod error: $ERR_MSG"
+            fi
+          fi
+
+          sh "$MODDIR/check_status.sh"
+
+          if [ -d /sys/module/amneziawg ]; then
+            _ver=$(cat /sys/module/amneziawg/version 2>/dev/null)
+            echo "Status: ✅ Loaded${_ver:+ (v$_ver)}"
+            grep -w "amneziawg" /proc/modules 2>/dev/null || true
+          else
+            echo "Status: ❌ NOT loaded"
+            echo "--- Recent kernel log (dmesg) ---"
+            dmesg 2>/dev/null | grep -iE "amneziawg|vermagic|disagrees|Unknown symbol" | tail -n 10 || true
+          fi
+
+          echo "--- Tools & App ---"
+          [ -x /system/bin/awg ] && echo "awg: OK" || echo "awg: missing (check metamodule)"
+          [ -x /system/bin/awg-quick ] && echo "awg-quick: OK" || echo "awg-quick: missing (check metamodule)"
+          if pm path org.amnezia.awg >/dev/null 2>&1; then
+            echo "App (org.amnezia.awg): installed"
+          else
+            echo "App (org.amnezia.awg): NOT installed"
+          fi
+          EOF
+          chmod 0755 ksu-mod/action.sh
 
           cat <<'EOF' > ksu-mod/customize.sh
           #!/system/bin/sh
           SKIPUNZIP=0
 
-          ui_print "- Setting permissions for AmneziaWG binaries..."
+          ui_print "- Setting permissions for AmneziaWG files..."
           set_perm_recursive "$MODPATH/system/bin" 0 2000 0755 0755
           set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+          set_perm "$MODPATH/boot-completed.sh" 0 0 0755
+          set_perm "$MODPATH/action.sh" 0 0 0755
+          set_perm "$MODPATH/check_status.sh" 0 0 0755
 
           if [ -f "$MODPATH/AmneziaWG.apk" ]; then
             ui_print "- Installing AmneziaWG Android app..."
@@ -494,6 +596,18 @@ jobs:
 
             rm -f "$TMP_APK" "$MODPATH/AmneziaWG.apk"
           fi
+
+          [ -f "$MODPATH/kmi.env" ] && . "$MODPATH/kmi.env"
+          if [ -d /sys/module/amneziawg ]; then
+            _ver=$(cat /sys/module/amneziawg/version 2>/dev/null)
+            _desc="status: ✅ Loaded${_ver:+ (v$_ver)} (reboot recommended) | ${KMI}"
+          else
+            _desc="status: ⏳ Reboot required to load module | ${KMI}"
+          fi
+          grep -v '^description=' "$MODPATH/module.prop" > "$MODPATH/module.prop.tmp"
+          printf 'description=%s\n' "$_desc" >> "$MODPATH/module.prop.tmp"
+          mv -f "$MODPATH/module.prop.tmp" "$MODPATH/module.prop"
+          chmod 0644 "$MODPATH/module.prop"
           EOF
           chmod 0755 ksu-mod/customize.sh
 
