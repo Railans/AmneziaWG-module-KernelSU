@@ -187,7 +187,7 @@ jobs:
           BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
 
           if "$BUILD_TOOLS/zipalign" 2>&1 | grep -q -- '-P '; then
-            "$BUILD_TOOLS/zipalign" -P 16 -p -f 4 "$RAW_APK" aligned.apk
+            "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$RAW_APK" aligned.apk
           else
             "$BUILD_TOOLS/zipalign" -p -f 4 "$RAW_APK" aligned.apk
           fi
