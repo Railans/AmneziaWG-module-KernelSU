@@ -15,6 +15,10 @@ on:
         description: 'Target uname -r (vermagic string)'
         required: true
         default: '6.1.162-android14-11-g9dd05ae3a1de-ab16261587'
+      app_ref:
+        description: 'AmneziaWG Android app branch/tag'
+        required: true
+        default: 'master'
   push:
     branches: [main]
     paths:
@@ -55,7 +59,10 @@ jobs:
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC_BIN="$(ls "$NDK_BIN"/aarch64-linux-android*-clang | sort -V | tail -1) -D_LINUX_WIREGUARD_H -D_UAPI_LINUX_WIREGUARD_H"
 
-          make -C awg-tools/src             PLATFORM=android WITH_WGQUICK=yes             CC="$CC_BIN"             RUNSTATEDIR=/data/misc/amneziawg
+          make -C awg-tools/src \
+            PLATFORM=android WITH_WGQUICK=yes \
+            CC="$CC_BIN" \
+            RUNSTATEDIR=/data/misc/amneziawg
 
           mkdir -p build-out
           install -m 0755 awg-tools/src/wg build-out/awg
@@ -70,8 +77,141 @@ jobs:
           if-no-files-found: error
           path: build-out/
 
+  build-app:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout AmneziaWG Android app
+        uses: actions/checkout@v4
+        with:
+          repository: amnezia-vpn/amneziawg-android
+          ref: ${{ github.event.inputs.app_ref || 'master' }}
+          submodules: recursive
+          fetch-depth: 0
+          path: awg-app
+
+      - name: Apply kernel backend fixes and patch android.c
+        run: |
+          set -e
+          git -C awg-app config user.name "github-actions"
+          git -C awg-app config user.email "actions@github.com"
+
+          if ! grep -q "libawg-quick.so" awg-app/tunnel/tools/CMakeLists.txt; then
+            echo "Attempting to merge PR #89 (kernel tools naming fix)..."
+            git -C awg-app fetch origin pull/89/head:pr-89 || true
+            if ! git -C awg-app merge --no-edit pr-89; then
+              echo "PR #89 merge conflicted, aborting and applying CMakeLists.txt fallback..."
+              git -C awg-app merge --abort || true
+              sed -i 's/libwg-quick\.so/libawg-quick.so/g; s/libwg\.so/libawg.so/g' awg-app/tunnel/tools/CMakeLists.txt
+            fi
+          fi
+
+          echo "Attempting to merge PR #90 (tunnel status tracking)..."
+          git -C awg-app fetch origin pull/90/head:pr-90 || true
+          git -C awg-app merge --no-edit pr-90 || git -C awg-app merge --abort || true
+
+          python3 - <<'EOF'
+          import re
+
+          p = "awg-app/tunnel/tools/amneziawg-tools/src/wg-quick/android.c"
+          with open(p, "r") as f:
+              code = f.read()
+
+          if '/sys/module/amneziawg' not in code:
+              code, n = re.subn(
+                  r'(if\s*\(\s*is_awg_on\s*\))(?=\s*\{?\s*cmd\("amneziawg-go)',
+                  r'if (is_awg_on && access("/sys/module/amneziawg", F_OK) != 0)',
+                  code,
+                  count=1
+              )
+              assert n == 1, "add_if() pattern not found in app submodule android.c"
+              with open(p, "w") as f:
+                  f.write(code)
+          EOF
+          grep -n -C 2 "amneziawg" awg-app/tunnel/tools/amneziawg-tools/src/wg-quick/android.c
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Build release APK (unsigned)
+        run: |
+          python3 - <<'EOF'
+          import re
+
+          p = "awg-app/ui/build.gradle.kts"
+          with open(p, "r") as f:
+              txt = f.read()
+          txt = re.sub(r'^\s*signingConfig\s*=.*$', '', txt, flags=re.MULTILINE)
+          with open(p, "w") as f:
+              f.write(txt)
+          EOF
+          cd awg-app
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Align and sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'amneziawg' }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'amneziawg' }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || 'amneziawg' }}
+        run: |
+          set -e
+          mkdir -p build-app-out
+          RAW_APK="$(find awg-app/ui/build/outputs/apk/release -name '*.apk' | head -1)"
+          test -f "$RAW_APK"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > release.keystore.jks
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore.jks \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=AmneziaWG, O=GKI-AutoBuild, C=US"
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
+
+          if "$BUILD_TOOLS/zipalign" 2>&1 | grep -q -- '-P '; then
+            "$BUILD_TOOLS/zipalign" -P 16 -p -f 4 "$RAW_APK" aligned.apk
+          else
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$RAW_APK" aligned.apk
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore.jks \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out build-app-out/AmneziaWG.apk \
+            aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose build-app-out/AmneziaWG.apk
+          ls -lh build-app-out/AmneziaWG.apk
+
+      - name: Upload AmneziaWG APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: amneziawg-app-apk
+          if-no-files-found: error
+          path: build-app-out/AmneziaWG.apk
+
   build-kmod:
-    needs: build-tools
+    needs: [build-tools, build-app]
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:${{ github.event.inputs.kmi || 'android14-6.1' }}
@@ -297,6 +437,12 @@ jobs:
           name: awg-tools-arm64
           path: ksu-mod/system/bin
 
+      - name: Download compiled AmneziaWG APK
+        uses: actions/download-artifact@v4
+        with:
+          name: amneziawg-app-apk
+          path: ksu-mod
+
       - name: Package KernelSU Next module zip
         env:
           KMI: ${{ github.event.inputs.kmi || 'android14-6.1' }}
@@ -304,6 +450,7 @@ jobs:
         run: |
           mkdir -p ksu-mod/META-INF/com/google/android
           cp awg/src/amneziawg.ko ksu-mod/
+          cp ksu-mod/AmneziaWG.apk ./AmneziaWG.apk
           chmod 0755 ksu-mod/system/bin/awg ksu-mod/system/bin/awg-quick
 
           cat <<EOF > ksu-mod/module.prop
@@ -312,15 +459,49 @@ jobs:
           version=${AWG_TAG}
           versionCode=3100
           author=GKI-AutoBuild
-          description=AmneziaWG ${AWG_TAG} kernel module and patched tools built for ${KMI}
+          description=AmneziaWG ${AWG_TAG} kernel module, patched tools and app built for ${KMI}
           EOF
 
           cat <<'EOF' > ksu-mod/post-fs-data.sh
           #!/system/bin/sh
           MODDIR=${0%/*}
-          insmod "$MODDIR/amneziawg.ko"
+          if [ ! -d /sys/module/amneziawg ]; then
+            insmod "$MODDIR/amneziawg.ko"
+          fi
           EOF
           chmod 0755 ksu-mod/post-fs-data.sh
+
+          cat <<'EOF' > ksu-mod/customize.sh
+          #!/system/bin/sh
+          SKIPUNZIP=0
+
+          ui_print "- Setting permissions for AmneziaWG binaries..."
+          set_perm_recursive "$MODPATH/system/bin" 0 2000 0755 0755
+          set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+
+          if [ -f "$MODPATH/AmneziaWG.apk" ]; then
+            ui_print "- Installing AmneziaWG Android app..."
+            TMP_APK="/data/local/tmp/AmneziaWG.apk"
+            cp -f "$MODPATH/AmneziaWG.apk" "$TMP_APK"
+            chmod 0644 "$TMP_APK"
+
+            if pm install -r "$TMP_APK" >/dev/null 2>&1; then
+              ui_print "- AmneziaWG app installed successfully"
+            else
+              ui_print "! Failed to install AmneziaWG app automatically (signature conflict?)"
+              ui_print "! Uninstall existing AmneziaWG first and install AmneziaWG.apk manually"
+            fi
+
+            rm -f "$TMP_APK" "$MODPATH/AmneziaWG.apk"
+          fi
+          EOF
+          chmod 0755 ksu-mod/customize.sh
+
+          cat <<'EOF' > ksu-mod/uninstall.sh
+          #!/system/bin/sh
+          pm uninstall org.amnezia.awg >/dev/null 2>&1 || true
+          EOF
+          chmod 0755 ksu-mod/uninstall.sh
 
           cat <<'EOF' > ksu-mod/META-INF/com/google/android/update-binary
           #!/sbin/sh
@@ -344,4 +525,5 @@ jobs:
           name: amneziawg-kmod-${{ github.event.inputs.kmi || 'android14-6.1' }}
           path: |
             awg/src/amneziawg.ko
+            AmneziaWG.apk
             amneziawg-kmod-*.zip
